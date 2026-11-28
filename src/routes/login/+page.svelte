@@ -25,7 +25,7 @@
 			const res = await fetch('/api/auth/login', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ email, password, ...(needsCode ? { totp: totp.trim() } : {}) })
+				body: JSON.stringify({ email, password, ...(needsCode ? { totp } : {}) })
 			});
 			if (!res.ok) {
 				const body = await res.json().catch(() => ({}));
@@ -106,15 +106,13 @@
 						id="totp"
 						inputmode="numeric"
 						autocomplete="one-time-code"
-						pattern="[0-9]{6}"
-						maxlength="6"
 						required
 						autofocus
 						placeholder="6-digit code"
 						bind:value={totp}
 						class="{ui.input} {ui.mono} tracking-[0.3em]"
 					/>
-					<p class="text-xs text-[var(--color-text-tertiary)]">From your authenticator app.</p>
+					<p class="text-xs text-[var(--color-text-tertiary)]">Enter the six digits from your authenticator app. Spaces and dashes are accepted.</p>
 				</div>
 			{/if}
 

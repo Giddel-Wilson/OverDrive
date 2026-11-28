@@ -7,10 +7,9 @@ const kdfAlgoSchema = z.enum(['PBKDF2', 'Argon2id']);
 const base64Schema = z.string().min(1).max(50_000);
 // Authenticator apps and clipboard managers can insert spaces, dashes, or
 // other formatting characters between TOTP digits. Canonicalize those first.
-const totpCodeSchema = z.preprocess(
-	(value) => (typeof value === 'string' ? value.replace(/\D/g, '') : value),
-	z.string().regex(/^\d{6}$/)
-);
+const totpCodeSchema = z.string()
+	.transform((value) => value.replace(/\D/g, ''))
+	.pipe(z.string().length(6, 'Enter the 6-digit code from your authenticator app.'));
 
 const recoveryFields = {
 	// Second copy of the private key, encrypted under the recovery key, plus

@@ -419,7 +419,13 @@ describe('TOTP two-factor', () => {
 			expect((await doLogin('2fa@example.com', a.password, { totp: totpAt(secret, t0) })).status).toBe(401);
 			vi.setSystemTime(t0 + 90_000);
 			const code = totpAt(secret, Date.now());
-			const good = await doLogin('2fa@example.com', a.password, { totp: code });
+			const grouped = code.slice(0, 3) + ' ' + code.slice(3);
+			for (const malformed of [grouped.slice(0, -1), grouped + '0']) {
+				const invalid = await doLogin('2fa@example.com', a.password, { totp: malformed });
+				expect(invalid.status).toBe(400);
+				expect(invalid.cookies.size).toBe(0);
+			}
+			const good = await doLogin('2fa@example.com', a.password, { totp: grouped });
 			expect(good.status).toBe(200);
 			expect(good.body.wrappedPrivateKey).toBeTruthy();
 			expect(good.cookies.has('overdrive_session')).toBe(true);
