@@ -18,6 +18,8 @@
     "db:restore": "node --env-file=.env scripts/db-restore.mjs",
     "db:verify-backup": "node --env-file=.env scripts/check-backup.mjs",
     "b2:cors": "node --env-file=.env scripts/set-b2-cors.mjs",
+    "r2:cors": "node --env-file=.env scripts/set-r2-cors.mjs",
+    "storage:migrate": "node --env-file=.env scripts/migrate-b2-to-r2.mjs",
     "test:ui": "vitest run --config vitest.ui.config.ts",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
   },

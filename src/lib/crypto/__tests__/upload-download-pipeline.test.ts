@@ -60,6 +60,23 @@ describe.each(['AES-GCM', 'ChaCha20-Poly1305'] as const)('direct upload → stre
 	});
 });
 
+it('writes every chunk to both configured storage providers before finalizing', async () => {
+	const server = installFakeServer({ mirrorDirect: true });
+	const kp = await generateEcdhKeypair();
+	const file = makeFile(CHUNK_SIZE_BYTES + 17, 'mirrored.bin');
+	const { fileId } = await encryptAndUploadFile({
+		file,
+		recipientPublicKey: kp.publicKey,
+		choice: { fileAlgo: 'AES-GCM', keyAlgo: 'ECDH-P256' }
+	});
+
+	const stored = server.files.get(fileId)!;
+	expect(server.stats.directPuts).toBe(4);
+	expect(server.stats.mirrorDirectPuts).toBe(2);
+	expect([...stored.chunks.keys()]).toEqual([...stored.mirrorChunks.keys()]);
+	expect(stored.complete).toBe(true);
+});
+
 describe('edge cases', () => {
 	it('handles an empty file (one empty chunk, still authenticated)', async () => {
 		const server = installFakeServer();

@@ -152,6 +152,22 @@ This calls B2's S3-compatible `PutBucketCors` using your `.env`. The application
 
 Backblaze B2 buckets are private by default, so ciphertext is only ever readable through your own authenticated routes, never a guessable public link.
 
+## Migrating live storage to Cloudflare R2
+
+R2 is S3-compatible and has no egress fees. Create a Cloudflare account at [dash.cloudflare.com/sign-up](https://dash.cloudflare.com/sign-up), open **Storage & databases → R2**, enable the R2 subscription, and create a private bucket for files. Create a second bucket for database backups if you want them isolated. Create an R2 S3 API token with object read/write access to both destination buckets; use its access-key ID and secret, not a global Cloudflare API token.
+
+Set `R2_ENDPOINT` to `https://<account-id>.r2.cloudflarestorage.com`, `R2_REGION=auto`, and configure `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET_NAME` in local `.env` and Vercel Production. Set `R2_BACKUP_BUCKET_NAME` only if using a separate backup bucket. Never commit or share the credentials.
+
+The migration is designed to keep B2 as the read source while copying:
+
+1. Deploy with `STORAGE_READ_PROVIDER=b2`, `STORAGE_WRITE_MIRROR_PROVIDER=r2`, `BACKUP_READ_PROVIDER=b2`, and `BACKUP_WRITE_MIRROR_PROVIDER=r2`. In the Cloudflare dashboard, open the file bucket's **Settings → CORS Policy** and allow the production origin, `PUT`, `GET`, and `HEAD`, with the headers used by the presigned upload.
+2. Check the source size with `npm run storage:migrate -- --dry-run`. Then copy and verify objects using `npm run storage:migrate`. This copies the file bucket and, when backups share that B2 bucket, only the `_database-backups/v1/` prefix to the backup bucket. It never deletes source objects.
+3. Wait at least one presigned-upload expiry interval (one hour), rerun the copy/sync, then run `npm run storage:migrate -- --verify-only`. Investigate any failure before cutover.
+4. After verification, switch to `STORAGE_READ_PROVIDER=r2`, `STORAGE_WRITE_MIRROR_PROVIDER=b2`, `BACKUP_READ_PROVIDER=r2`, and `BACKUP_WRITE_MIRROR_PROVIDER=b2`, then deploy. Keep mirroring to B2 during the rollback period. To roll back reads, change the read providers to `b2`; keep the mirror enabled.
+5. Once R2 has been stable and backups verified, remove the mirror settings. Keep the original B2 data until you have independently confirmed the migration and retention requirements.
+
+The migration script only copies and verifies; it does not delete source objects or destination-only objects. Keep enough R2 capacity for the full source data before starting. The app's object-scoped R2 token cannot change bucket CORS; configure CORS in the dashboard or use a separate suitably privileged token for `npm run r2:cors`. If the B2 account refuses source reads because of a usage cap, resolve that with Backblaze before copying.
+
 ## Auth & key flow
 
 - `/register` — generates an RSA-OAEP or ECDH keypair in-browser, derives an Argon2id wrapping key from the chosen password, encrypts the private key with it, and submits `{publicKeyJwk, wrappedPrivateKey, ...}` alongside a normal Argon2id auth-password hash (`@node-rs/argon2`, server-side). Sets an HttpOnly JWT session cookie (`jose`).

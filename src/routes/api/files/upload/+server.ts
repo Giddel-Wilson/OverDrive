@@ -131,7 +131,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		const entries = await Promise.all(
 			indexes.map(async (i) => [i, await store.presignPut(chunkKey(user.id, file.id, i))] as const)
 		);
-		return json({ urls: Object.fromEntries(entries) });
+		const urls = Object.fromEntries(entries.map(([index, targets]) => [index, targets[0]]));
+		const mirrorUrls = Object.fromEntries(entries.flatMap(([index, targets]) =>
+			targets[1] ? [[index, targets[1]]] : []
+		));
+		return json({ urls, mirrorUrls });
 	}
 
 	if (rawBody.action === 'finalize') {
@@ -150,7 +154,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		// the AEAD tag on every chunk plus the client's SHA-256 over the whole
 		// ciphertext, re-checked on every download.
 		const prefix = chunkPrefix(user.id, file.id);
-		const present = indexesFromKeys(prefix, await filesStore().list(prefix));
+		const present = indexesFromKeys(prefix, await filesStore().listPrimary(prefix));
 		const missing: number[] = [];
 		let total = 0;
 		for (let i = 0; i < file.totalChunks; i++) {
@@ -190,7 +194,7 @@ export const GET: RequestHandler = async ({ url, locals }) => {
 
 	const file = await ownedPendingUpload(fileId, user.id);
 	const prefix = chunkPrefix(user.id, file.id);
-	const present = indexesFromKeys(prefix, await filesStore().list(prefix));
+	const present = indexesFromKeys(prefix, await filesStore().listPrimary(prefix));
 
 	return json({
 		status: file.uploadStatus,

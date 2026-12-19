@@ -5,6 +5,7 @@ import type { EncryptedFileRecord } from '../download-pipeline';
 interface StoredFile {
 	init: Record<string, any>;
 	chunks: Map<number, Uint8Array>;
+	mirrorChunks: Map<number, Uint8Array>;
 	sha?: string;
 	complete: boolean;
 	versionNumber: number;
@@ -16,10 +17,13 @@ interface StoredFile {
  * presigned URL / relay PUT / status / finalize) and the chunk download
  * route, so pipeline code runs unmodified.
  */
-export function installFakeServer(opts: { failDirectPut?: (fileId: string, index: number, attempt: number) => 'http500' | 'network' | null } = {}) {
+export function installFakeServer(opts: {
+	mirrorDirect?: boolean;
+	failDirectPut?: (fileId: string, index: number, attempt: number) => 'http500' | 'network' | null
+} = {}) {
 	const files = new Map<string, StoredFile>();
 	const versions = new Map<string, StoredFile[]>();
-	const stats = { directPuts: 0, relayPuts: 0, presignCalls: 0, directAttempts: new Map<string, number>() };
+	const stats = { directPuts: 0, mirrorDirectPuts: 0, relayPuts: 0, presignCalls: 0, directAttempts: new Map<string, number>() };
 	let nextId = 1;
 
 	const json = (body: unknown, status = 200) =>
@@ -30,17 +34,21 @@ export function installFakeServer(opts: { failDirectPut?: (fileId: string, index
 		const method = (init?.method ?? 'GET').toUpperCase();
 
 		// --- direct (presigned) PUT to "object storage"
-		if (url.host === 'b2.test' && method === 'PUT') {
+		if ((url.host === 'b2.test' || url.host === 'r2.test') && method === 'PUT') {
 			const [, fileId, chunk] = /^\/([^/]+)\/chunk-(\d+)$/.exec(url.pathname)!;
 			const index = Number(chunk);
-			const key = `${fileId}:${index}`;
+			const isMirror = url.host === 'r2.test';
+			const key = `${url.host}:${fileId}:${index}`;
 			const attempt = (stats.directAttempts.get(key) ?? 0) + 1;
 			stats.directAttempts.set(key, attempt);
 			const fail = opts.failDirectPut?.(fileId, index, attempt);
 			if (fail === 'network') throw new TypeError('Failed to fetch');
 			if (fail === 'http500') return new Response('boom', { status: 500 });
 			stats.directPuts++;
-			files.get(fileId)!.chunks.set(index, new Uint8Array(init!.body as Uint8Array));
+			if (isMirror) {
+				stats.mirrorDirectPuts++;
+				files.get(fileId)!.mirrorChunks.set(index, new Uint8Array(init!.body as Uint8Array));
+			} else files.get(fileId)!.chunks.set(index, new Uint8Array(init!.body as Uint8Array));
 			return new Response(null, { status: 200 });
 		}
 
@@ -53,18 +61,24 @@ export function installFakeServer(opts: { failDirectPut?: (fileId: string, index
 						if (!current?.complete || current.versionNumber !== body.baseVersion) return json({ message: 'The current version changed' }, 409);
 					}
 					const id = `file-${nextId++}`;
-					files.set(id, { init: body, chunks: new Map(), complete: false, versionNumber: 1 });
+					files.set(id, { init: body, chunks: new Map(), mirrorChunks: new Map(), complete: false, versionNumber: 1 });
 					return json({ fileId: id });
 				}
 				if (body.action === 'presign') {
 					stats.presignCalls++;
 					const urls: Record<number, string> = {};
-					for (const i of body.indexes) urls[i] = `https://b2.test/${body.fileId}/chunk-${i}`;
-					return json({ urls });
+					const mirrorUrls: Record<number, string> = {};
+					for (const i of body.indexes) {
+						urls[i] = `https://b2.test/${body.fileId}/chunk-${i}`;
+						if (opts.mirrorDirect) mirrorUrls[i] = `https://r2.test/${body.fileId}/chunk-${i}`;
+					}
+					return json({ urls, mirrorUrls });
 				}
 				if (body.action === 'finalize') {
 					const f = files.get(body.fileId)!;
-					const missing = [...Array(f.init.totalChunks).keys()].filter((i) => !f.chunks.has(i));
+					const missing = [...Array(f.init.totalChunks).keys()].filter((i) =>
+						!f.chunks.has(i) || (opts.mirrorDirect && !f.mirrorChunks.has(i))
+					);
 					if (missing.length) return json({ message: `${missing.length} chunk(s) never reached storage`, missing }, 409);
 					const replacedId = f.init.replacesFileId as string | undefined;
 					const current = replacedId ? files.get(replacedId) : undefined;
@@ -90,7 +104,8 @@ export function installFakeServer(opts: { failDirectPut?: (fileId: string, index
 			}
 			if (method === 'GET') {
 				const f = files.get(url.searchParams.get('fileId')!)!;
-				return json({ status: f.complete ? 'complete' : 'uploading', totalChunks: f.init.totalChunks, uploaded: [...f.chunks.keys()].sort((a, b) => a - b) });
+				const uploaded = [...f.chunks.keys()].filter((i) => !opts.mirrorDirect || f.mirrorChunks.has(i));
+				return json({ status: f.complete ? 'complete' : 'uploading', totalChunks: f.init.totalChunks, uploaded: uploaded.sort((a, b) => a - b) });
 			}
 		}
 

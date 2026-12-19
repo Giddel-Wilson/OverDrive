@@ -23,27 +23,7 @@ function requireEnv(name: string): string {
 	return value;
 }
 
-let cachedClient: S3Client | null = null;
-
-function s3Client(): S3Client {
-	if (cachedClient) return cachedClient;
-	cachedClient = new S3Client({
-		region: env.B2_REGION || 'us-west-004', // Backblaze doesn't use AWS regions, but the SDK requires a value — must match your bucket's actual region
-		endpoint: requireEnv('B2_ENDPOINT'), // e.g. https://s3.us-west-004.backblazeb2.com
-		credentials: {
-			accessKeyId: requireEnv('B2_KEY_ID'),
-			secretAccessKey: requireEnv('B2_APPLICATION_KEY')
-		},
-		// Newer SDK versions add a CRC32 checksum header/query param to every
-		// PutObject by default. Backblaze B2 rejects (or mis-validates) those,
-		// and for presigned URLs the browser would have to reproduce the
-		// checksum of a body it hasn't produced yet. Only send checksums when
-		// an operation actually requires one.
-		requestChecksumCalculation: 'WHEN_REQUIRED',
-		responseChecksumValidation: 'WHEN_REQUIRED'
-	});
-	return cachedClient;
-}
+export type StorageProvider = 'b2' | 'r2';
 
 export interface StoredObject {
 	key: string;
@@ -51,87 +31,138 @@ export interface StoredObject {
 	lastModified?: Date;
 }
 
-/**
- * Thin wrapper over the B2 (S3-compatible) bucket. Same set/get/delete
- * shape the routes already used, plus list / deleteMany for upload
- * verification and permanent deletion, and presignPut so the browser can
- * upload ciphertext chunks straight to the bucket.
- */
-export function filesStore(bucketName?: string) {
-	const client = s3Client();
-	const Bucket = bucketName || requireEnv('B2_BUCKET_NAME');
+interface StoreTarget {
+	provider: StorageProvider;
+	bucket: string;
+}
+
+const cachedClients = new Map<StorageProvider, S3Client>();
+
+function providerFromEnv(value: string | undefined, variable: string, fallback: StorageProvider): StorageProvider {
+	if (value === undefined || value === '') return fallback;
+	if (value === 'b2' || value === 'r2') return value;
+	throw new Error(`${variable} must be "b2" or "r2"`);
+}
+
+function s3Client(provider: StorageProvider): S3Client {
+	const cached = cachedClients.get(provider);
+	if (cached) return cached;
+
+	const prefix = provider === 'b2' ? 'B2' : 'R2';
+	const client = new S3Client({
+		region: env[`${prefix}_REGION`] || (provider === 'r2' ? 'auto' : 'us-west-004'),
+		endpoint: requireEnv(`${prefix}_ENDPOINT`),
+		credentials: {
+			accessKeyId: requireEnv(provider === 'b2' ? 'B2_KEY_ID' : 'R2_ACCESS_KEY_ID'),
+			secretAccessKey: requireEnv(provider === 'b2' ? 'B2_APPLICATION_KEY' : 'R2_SECRET_ACCESS_KEY')
+		},
+		requestChecksumCalculation: 'WHEN_REQUIRED',
+		responseChecksumValidation: 'WHEN_REQUIRED'
+	});
+	cachedClients.set(provider, client);
+	return client;
+}
+
+function providerBucket(provider: StorageProvider, backup: boolean): string {
+	if (provider === 'b2') {
+		return backup ? env.B2_BACKUP_BUCKET_NAME || requireEnv('B2_BUCKET_NAME') : requireEnv('B2_BUCKET_NAME');
+	}
+	return backup ? env.R2_BACKUP_BUCKET_NAME || requireEnv('R2_BUCKET_NAME') : requireEnv('R2_BUCKET_NAME');
+}
+
+function configuredTargets(readName: string, mirrorName: string, backup: boolean): StoreTarget[] {
+	const readProvider = providerFromEnv(env[readName], readName, 'b2');
+	const mirrorProvider = providerFromEnv(env[mirrorName], mirrorName, readProvider);
+	if (env[mirrorName] && mirrorProvider === readProvider) {
+		throw new Error(`${mirrorName} must differ from ${readName}`);
+	}
+	const providers = env[mirrorName] ? [readProvider, mirrorProvider] : [readProvider];
+	return providers.map((provider) => ({ provider, bucket: providerBucket(provider, backup) }));
+}
+
+function createStore(targets: StoreTarget[]) {
+	const stores = targets.map(({ provider, bucket }) => ({ bucket, client: s3Client(provider) }));
+	const primary = stores[0];
+	if (!primary) throw new Error('At least one object storage provider must be configured');
+
+	async function listFrom(store: (typeof stores)[number], prefix: string): Promise<StoredObject[]> {
+		const out: StoredObject[] = [];
+		let ContinuationToken: string | undefined;
+		do {
+			const res = await store.client.send(new ListObjectsV2Command({
+				Bucket: store.bucket, Prefix: prefix, ContinuationToken
+			}));
+			for (const o of res.Contents ?? []) if (o.Key) out.push({ key: o.Key, size: o.Size ?? 0 });
+			ContinuationToken = res.IsTruncated ? res.NextContinuationToken : undefined;
+		} while (ContinuationToken);
+		return out;
+	}
 
 	return {
 		async set(key: string, data: ArrayBuffer): Promise<void> {
-			await client.send(new PutObjectCommand({ Bucket, Key: key, Body: new Uint8Array(data) }));
+			await Promise.all(stores.map(({ client, bucket }) =>
+				client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: new Uint8Array(data) }))
+			));
 		},
 
 		async get(key: string, _opts?: { type: 'arrayBuffer' }): Promise<ArrayBuffer | null> {
 			try {
-				const res = await client.send(new GetObjectCommand({ Bucket, Key: key }));
+				const res = await primary.client.send(new GetObjectCommand({ Bucket: primary.bucket, Key: key }));
 				if (!res.Body) return null;
 				const bytes = await res.Body.transformToByteArray();
 				return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 			} catch (err) {
 				if (err instanceof NotFound) return null;
-				// The S3 SDK sometimes surfaces a missing key as a generic error
-				// with a 404 status rather than throwing NotFound directly,
-				// depending on the provider — Backblaze's S3-compatible API
-				// included. Treat either shape as "not found".
 				if (
 					typeof err === 'object' &&
 					err !== null &&
 					'$metadata' in err &&
 					(err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404
-				) {
-					return null;
-				}
+				) return null;
 				throw err;
 			}
 		},
 
 		async delete(key: string): Promise<void> {
-			await client.send(new DeleteObjectCommand({ Bucket, Key: key }));
+			await Promise.all(stores.map(({ client, bucket }) =>
+				client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+			));
 		},
 
-		/** Deletes many keys (1000 per request, the S3 limit). Failures are reported, not thrown. */
 		async deleteMany(keys: string[]): Promise<{ failed: string[] }> {
-			const failed: string[] = [];
-			for (let i = 0; i < keys.length; i += 1000) {
-				const batch = keys.slice(i, i + 1000);
-				try {
-					const res = await client.send(
-						new DeleteObjectsCommand({ Bucket, Delete: { Objects: batch.map((Key) => ({ Key })), Quiet: true } })
-					);
-					for (const e of res.Errors ?? []) if (e.Key) failed.push(e.Key);
-				} catch {
-					failed.push(...batch);
+			const results = await Promise.all(stores.map(async ({ client, bucket }) => {
+				const failed: string[] = [];
+				for (let i = 0; i < keys.length; i += 1000) {
+					const batch = keys.slice(i, i + 1000);
+					try {
+						const res = await client.send(new DeleteObjectsCommand({
+							Bucket: bucket, Delete: { Objects: batch.map((Key) => ({ Key })), Quiet: true }
+						}));
+						for (const e of res.Errors ?? []) if (e.Key) failed.push(e.Key);
+					} catch {
+						failed.push(...batch);
+					}
 				}
-			}
-			return { failed };
+				return failed;
+			}));
+			return { failed: [...new Set(results.flat())] };
 		},
 
-		/** Lists every object under a prefix (follows pagination). */
 		async list(prefix: string): Promise<StoredObject[]> {
-			const out: StoredObject[] = [];
-			let ContinuationToken: string | undefined;
-			do {
-				const res = await client.send(new ListObjectsV2Command({ Bucket, Prefix: prefix, ContinuationToken }));
-				for (const o of res.Contents ?? []) if (o.Key) out.push({ key: o.Key, size: o.Size ?? 0 });
-				ContinuationToken = res.IsTruncated ? res.NextContinuationToken : undefined;
-			} while (ContinuationToken);
-			return out;
+			const results = await Promise.all(stores.map((store) => listFrom(store, prefix)));
+			const objects = new Map<string, StoredObject>();
+			for (const result of results) for (const object of result) objects.set(object.key, object);
+			return [...objects.values()];
 		},
 
-		/** One page of keys (for sweeping a big bucket across several runs). */
-		async listPage(
-			prefix: string,
-			continuationToken?: string,
-			maxKeys = 1000
-		): Promise<{ objects: StoredObject[]; next?: string }> {
-			const res = await client.send(
-				new ListObjectsV2Command({ Bucket, Prefix: prefix, ContinuationToken: continuationToken, MaxKeys: maxKeys })
-			);
+		async listPrimary(prefix: string): Promise<StoredObject[]> {
+			return listFrom(primary, prefix);
+		},
+
+		async listPage(prefix: string, continuationToken?: string, maxKeys = 1000): Promise<{ objects: StoredObject[]; next?: string }> {
+			const res = await primary.client.send(new ListObjectsV2Command({
+				Bucket: primary.bucket, Prefix: prefix, ContinuationToken: continuationToken, MaxKeys: maxKeys
+			}));
 			return {
 				objects: (res.Contents ?? [])
 					.filter((o) => o.Key)
@@ -140,11 +171,26 @@ export function filesStore(bucketName?: string) {
 			};
 		},
 
-		/** A time-limited URL the browser can PUT one ciphertext chunk to directly. */
-		async presignPut(key: string, expiresIn = PRESIGN_EXPIRES_SECONDS): Promise<string> {
-			return getSignedUrl(client, new PutObjectCommand({ Bucket, Key: key }), { expiresIn });
+		async presignPut(key: string, expiresIn = PRESIGN_EXPIRES_SECONDS): Promise<string[]> {
+			return Promise.all(stores.map(({ client, bucket }) =>
+				getSignedUrl(client, new PutObjectCommand({ Bucket: bucket, Key: key }), { expiresIn })
+			));
 		}
 	};
+}
+
+export function filesStore() {
+	return createStore(configuredTargets('STORAGE_READ_PROVIDER', 'STORAGE_WRITE_MIRROR_PROVIDER', false));
+}
+
+export function backupStore() {
+	if (env.BACKUP_READ_PROVIDER) {
+		return createStore(configuredTargets('BACKUP_READ_PROVIDER', 'BACKUP_WRITE_MIRROR_PROVIDER', true));
+	}
+	const mirrorName = env.BACKUP_WRITE_MIRROR_PROVIDER !== undefined
+		? 'BACKUP_WRITE_MIRROR_PROVIDER'
+		: 'STORAGE_WRITE_MIRROR_PROVIDER';
+	return createStore(configuredTargets('STORAGE_READ_PROVIDER', mirrorName, true));
 }
 
 /** Object-key helpers shared by every route that touches chunk storage. */

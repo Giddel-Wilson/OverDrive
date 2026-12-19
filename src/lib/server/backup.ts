@@ -4,7 +4,7 @@ import { neon } from '@neondatabase/serverless';
 import { and, eq, lt } from 'drizzle-orm';
 import { env } from '$env/dynamic/private';
 import { db, maintenanceState } from './db';
-import { filesStore } from './blob-store';
+import { backupStore } from './blob-store';
 import { backupEncryptionKey, captureDatabase, storeVerifiedBackup, type BackupResult } from './backup-core';
 
 const LOCK = 'database_backup_lock';
@@ -45,7 +45,7 @@ export async function runDatabaseBackup(): Promise<BackupResult> {
 			query: (statement) => sql(statement),
 			transaction: (statements) => sql.transaction(statements.map((statement) => sql(statement)), { isolationLevel: 'RepeatableRead', readOnly: true })
 		});
-		const result = await storeVerifiedBackup(snapshot, env.BACKUP_ENCRYPTION_KEY!, filesStore(env.B2_BACKUP_BUCKET_NAME), backupRetentionDays());
+		const result = await storeVerifiedBackup(snapshot, env.BACKUP_ENCRYPTION_KEY!, backupStore(), backupRetentionDays());
 		await db.insert(maintenanceState).values({ key: SUCCESS, value: JSON.stringify(result) })
 			.onConflictDoUpdate({ target: maintenanceState.key, set: { value: JSON.stringify(result), updatedAt: new Date() } });
 		await db.delete(maintenanceState).where(eq(maintenanceState.key, FAILURE));

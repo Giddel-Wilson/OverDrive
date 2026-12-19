@@ -47,6 +47,8 @@ vi.mock('$server/blob-store', async () => {
 			},
 			list: async (prefix: string) =>
 				[...mem.blobs].filter(([k]) => k.startsWith(prefix)).map(([key, v]) => ({ key, size: v.length })),
+			listPrimary: async (prefix: string) =>
+				[...mem.blobs].filter(([k]) => k.startsWith(prefix)).map(([key, v]) => ({ key, size: v.length })),
 			listPage: async (prefix: string, token?: string) => {
 				// Like S3: the continuation token means "keys after this one", so deleting
 				// objects between pages doesn't make the listing skip any.
@@ -61,7 +63,7 @@ vi.mock('$server/blob-store', async () => {
 					next: keys.length > mem.pageSize ? slice[slice.length - 1] : undefined
 				};
 			},
-			presignPut: async (k: string) => `https://b2.test/${k}`
+			presignPut: async (k: string) => [`https://b2.test/${k}`]
 		})
 	};
 });

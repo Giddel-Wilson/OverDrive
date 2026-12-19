@@ -89,7 +89,7 @@ async function postJson(body: unknown, errorMessage: string) {
  * expires or is rejected.
  */
 function createPresigner(fileId: string, totalChunks: number, skip: Set<number>) {
-	const urls = new Map<number, string>();
+	const urls = new Map<number, string[]>();
 	const loading = new Map<number, Promise<void>>();
 
 	function load(batch: number): Promise<void> {
@@ -101,15 +101,18 @@ function createPresigner(fileId: string, totalChunks: number, skip: Set<number>)
 		}
 		const p = (async () => {
 			if (indexes.length === 0) return;
-			const { urls: fresh } = await postJson({ action: 'presign', fileId, indexes }, 'Could not get upload URLs');
-			for (const [k, v] of Object.entries(fresh as Record<string, string>)) urls.set(Number(k), v);
+			const { urls: fresh, mirrorUrls } = await postJson({ action: 'presign', fileId, indexes }, 'Could not get upload URLs');
+			const mirrors = (mirrorUrls ?? {}) as Record<string, string>;
+			for (const [k, v] of Object.entries(fresh as Record<string, string>)) {
+				urls.set(Number(k), mirrors[k] ? [v, mirrors[k]] : [v]);
+			}
 		})().finally(() => loading.delete(batch));
 		loading.set(batch, p);
 		return p;
 	}
 
 	return {
-		async get(index: number): Promise<string> {
+		async get(index: number): Promise<string[]> {
 			if (!urls.has(index)) await load(Math.floor(index / PRESIGN_BATCH_SIZE));
 			const url = urls.get(index);
 			if (!url) throw new Error('Upload URL missing');
@@ -164,11 +167,14 @@ async function runChunkUpload(o: ChunkRunOptions): Promise<{ fileId?: string; ve
 		});
 
 	async function putDirect(index: number, cipher: Uint8Array) {
-		const url = await presigner.get(index);
-		const res = await fetch(url, { method: 'PUT', body: cipher as BufferSource, signal });
-		if (!res.ok) {
-			if (res.status === 403) presigner.invalidate(index); // likely an expired URL — fetch a fresh one next attempt
-			throw new HttpError(res.status);
+		const urls = await presigner.get(index);
+		const results = await Promise.all(urls.map((url) =>
+			fetch(url, { method: 'PUT', body: cipher as BufferSource, signal })
+		));
+		const failed = results.find((res) => !res.ok);
+		if (failed) {
+			if (failed.status === 403) presigner.invalidate(index);
+			throw new HttpError(failed.status);
 		}
 		directSucceeded = true;
 	}
