@@ -3,14 +3,19 @@
 	import { ShieldCheck, Lock, Loader2, Download, AlertCircle, FileLock2 } from 'lucide-svelte';
 	import {
 		unwrapShareFileKey,
+		createShareChunkFetcher,
 		shareRecordAsEncryptedFileRecord,
 		type ShareRecord
 	} from '$crypto/share-pipeline';
 	import {
 		downloadAndDecryptFile,
+		decryptFileToSink,
+		canStreamToDisk,
+		createDiskSink,
 		decryptRecordMetadata,
 		triggerBrowserDownload,
-		type DecryptedMetadata
+		type DecryptedMetadata,
+		type PlaintextSink
 	} from '$crypto/download-pipeline';
 
 	const token = page.params.token;
@@ -26,8 +31,15 @@
 	let fileKey = $state<Uint8Array | null>(null);
 
 	let downloading = $state(false);
+	let downloadPercent = $state(0);
 	let downloadError = $state<string | null>(null);
 	let downloaded = $state(false);
+	const STREAM_TO_DISK_ABOVE = 100 * 1024 * 1024;
+
+	function requireShareToken(value: string | undefined): string {
+		if (!value) throw new Error('Missing share link token');
+		return value;
+	}
 
 	async function loadRecord() {
 		try {
@@ -44,6 +56,13 @@
 		}
 	}
 	loadRecord();
+
+	function requireDownloadGrant(value: unknown): string {
+		if (typeof value !== 'string' || value.length === 0) {
+			throw new Error('The download grant was invalid. Reload the page and try again.');
+		}
+		return value;
+	}
 
 	async function handleUnlock(e: Event) {
 		e.preventDefault();
@@ -73,19 +92,33 @@
 		if (!record || !fileKey) return;
 		downloadError = null;
 		downloading = true;
+		downloadPercent = 0;
+		let disk: PlaintextSink | null = null;
+		let diskWriteStarted = false;
 		try {
+			if (canStreamToDisk() && metadata && metadata.size > STREAM_TO_DISK_ABOVE) {
+				disk = await createDiskSink(metadata.name, metadata.mimeType);
+				if (!disk) return;
+			}
 			const shared = shareRecordAsEncryptedFileRecord(record);
 			const reservation = await fetch(`/api/share/${token}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ versionNumber: record.versionNumber }) });
 			const admission = await reservation.json();
 			if (!reservation.ok) throw new Error(admission.message ?? 'This download is no longer available');
-			const { blob, metadata: meta } = await downloadAndDecryptFile(shared, fileKey, (i) =>
-				fetch(`/api/share/${token}/chunks/${i}?grant=${encodeURIComponent(admission.grant)}`)
-			);
-			triggerBrowserDownload(blob, meta?.name ?? 'decrypted-file');
+			const grant = requireDownloadGrant(admission.grant);
+			const fetchChunk = createShareChunkFetcher(requireShareToken(token), grant, record.totalChunks);
+			const onProgress = (progress: { percent: number }) => (downloadPercent = progress.percent);
+			if (disk) {
+				diskWriteStarted = true;
+				await decryptFileToSink(shared, fileKey, disk, { fetchChunk, onProgress });
+			} else {
+				const { blob, metadata: meta } = await downloadAndDecryptFile(shared, fileKey, fetchChunk, onProgress);
+				triggerBrowserDownload(blob, meta?.name ?? 'decrypted-file');
+			}
 			downloaded = true;
 		} catch (e) {
 			downloadError = e instanceof Error ? e.message : 'Download failed';
 		} finally {
+			if (disk && !diskWriteStarted) await disk.abort();
 			downloading = false;
 		}
 	}
@@ -191,7 +224,7 @@
 				>
 					{#if downloading}
 						<Loader2 class="h-4 w-4 animate-spin" aria-hidden="true" />
-						Decrypting…
+						Decrypting… {Math.floor(downloadPercent)}%
 					{:else}
 						<Download class="h-4 w-4" aria-hidden="true" />
 						{downloaded ? 'Download again' : 'Decrypt & download'}

@@ -47,12 +47,12 @@ export interface DownloadProgress {
 /** How to fetch one ciphertext chunk. Defaults to the authenticated per-user
  * route; the public share flow supplies a different one pointing at
  * /api/share/[token]/chunks/[index] instead. */
-export type ChunkFetcher = (index: number) => Promise<Response>;
+export type ChunkFetcher = (index: number, signal?: AbortSignal) => Promise<Response>;
 
 function defaultChunkFetcher(record: EncryptedFileRecord): ChunkFetcher {
 	return record.versionOf
-		? (index) => fetch(`/api/files/${record.versionOf}/versions/${record.id}/chunks/${index}`)
-		: (index) => fetch(`/api/files/${record.id}/chunks/${index}?revision=${record.versionNumber ?? 1}`);
+		? (index, signal) => fetch(`/api/files/${record.versionOf}/versions/${record.id}/chunks/${index}`, { signal })
+		: (index, signal) => fetch(`/api/files/${record.id}/chunks/${index}?revision=${record.versionNumber ?? 1}`, { signal });
 }
 
 /**
@@ -161,30 +161,40 @@ export async function createDiskSink(suggestedName: string, mimeType?: string): 
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const CHUNK_FETCH_TIMEOUT_MS = 30_000;
 
 async function fetchCipherChunk(fetchChunk: ChunkFetcher, index: number, total: number): Promise<Uint8Array> {
 	let lastError: unknown;
 	for (let attempt = 0; attempt < 3; attempt++) {
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), CHUNK_FETCH_TIMEOUT_MS);
 		try {
-			const res = await fetchChunk(index);
+			const res = await fetchChunk(index, controller.signal);
 			if (!res.ok) {
 				const err = new Error(`Failed to fetch chunk ${index + 1} of ${total}`);
 				// 4xx = the request itself is wrong (auth, trashed, expired link) — retrying won't help.
 				if (res.status >= 400 && res.status < 500) throw Object.assign(err, { fatal: true });
 				throw err;
 			}
-			const { chunk } = await res.json();
-			return fromBase64(chunk);
+			if (res.headers.get('content-type')?.includes('application/json')) {
+				const { chunk } = await res.json();
+				return fromBase64(chunk);
+			}
+			return new Uint8Array(await res.arrayBuffer());
 		} catch (err) {
 			lastError = err;
 			if ((err as { fatal?: boolean }).fatal) break;
+		} finally {
+			clearTimeout(timeout);
+		}
+		if (attempt < 2) {
 			await sleep(400 * 2 ** attempt);
 		}
 	}
 	throw lastError;
 }
 
-const PREFETCH = 3;
+const PREFETCH = 8;
 
 /**
  * Fetches, hash-checks and decrypts a file chunk by chunk into `sink`,
@@ -200,26 +210,26 @@ export async function decryptFileToSink(
 	const fetchChunk = opts.fetchChunk ?? defaultChunkFetcher(record);
 	const { onProgress } = opts;
 
-	// A missing hash means the upload's finalize step never completed —
-	// treat that as untrustworthy rather than silently skipping verification.
-	if (!record.ciphertextSha256) {
-		throw new Error(
-			'This file has no integrity hash on record, which means its upload never finished. It cannot be safely decrypted — delete it and upload it again.'
-		);
-	}
-
-	const baseNonce = fromBase64(record.fileIv);
-	const hasher = await createSha256Stream();
-	const inflight = new Map<number, Promise<Uint8Array>>();
-	const ensure = (i: number) => {
-		if (i < record.totalChunks && !inflight.has(i)) {
-			const p = fetchCipherChunk(fetchChunk, i, record.totalChunks);
-			p.catch(() => {}); // surfaced when awaited below
-			inflight.set(i, p);
-		}
-	};
-
 	try {
+		// A missing hash means the upload's finalize step never completed —
+		// treat it as untrustworthy rather than silently skipping verification.
+		if (!record.ciphertextSha256) {
+			throw new Error(
+				'This file has no integrity hash on record, which means its upload never finished. It cannot be safely decrypted — delete it and upload it again.'
+			);
+		}
+
+		const baseNonce = fromBase64(record.fileIv);
+		const hasher = await createSha256Stream();
+		const inflight = new Map<number, Promise<Uint8Array>>();
+		const ensure = (i: number) => {
+			if (i < record.totalChunks && !inflight.has(i)) {
+				const p = fetchCipherChunk(fetchChunk, i, record.totalChunks);
+				p.catch(() => {}); // surfaced when awaited below
+				inflight.set(i, p);
+			}
+		};
+
 		for (let i = 0; i < record.totalChunks; i++) {
 			for (let k = 0; k < PREFETCH; k++) ensure(i + k);
 			const cipher = await inflight.get(i)!;

@@ -1,5 +1,5 @@
 import { fromBase64, toBase64 } from './encoding';
-import { unwrapRecordFileKey, type EncryptedFileRecord } from './download-pipeline';
+import { unwrapRecordFileKey, type ChunkFetcher, type EncryptedFileRecord } from './download-pipeline';
 import { wrapKeyWithPassword, unwrapKeyWithPassword, IncorrectPasswordError } from './password-wrap';
 import { DEFAULT_ARGON2ID_PARAMS } from './kdf';
 import type { KdfParams } from './types';
@@ -107,5 +107,54 @@ export function shareRecordAsEncryptedFileRecord(record: ShareRecord): Encrypted
 		totalChunks: record.totalChunks,
 		ciphertextSha256: record.ciphertextSha256,
 		metadata: record.metadata
+	};
+}
+
+const SHARE_URL_BATCH_SIZE = 32;
+
+/** Fetches shared ciphertext directly from object storage using short-lived, grant-authorized URLs. */
+export function createShareChunkFetcher(token: string, grant: string, totalChunks: number): ChunkFetcher {
+	const urls = new Map<number, string>();
+	const pending = new Map<number, Promise<void>>();
+
+	function loadBatch(batch: number, signal?: AbortSignal): Promise<void> {
+		const existing = pending.get(batch);
+		if (existing) return existing;
+
+		const start = batch * SHARE_URL_BATCH_SIZE;
+		const indexes = Array.from({ length: Math.min(SHARE_URL_BATCH_SIZE, totalChunks - start) }, (_, i) => start + i);
+		const request = (async () => {
+			const response = await fetch(`/api/share/${token}/chunk-urls`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ grant, indexes }),
+				signal
+			});
+			if (!response.ok) {
+				const body = await response.json().catch(() => ({}));
+				throw new Error(body.message ?? 'Could not prepare the shared download');
+			}
+			const body = (await response.json()) as { urls: Record<string, string> };
+			for (const [index, url] of Object.entries(body.urls)) urls.set(Number(index), url);
+		})();
+		pending.set(batch, request);
+		request.then(() => pending.delete(batch), () => pending.delete(batch));
+		return request;
+	}
+
+	return async (index, signal) => {
+		const batch = Math.floor(index / SHARE_URL_BATCH_SIZE);
+		if (!urls.has(index)) await loadBatch(batch, signal);
+		const url = urls.get(index);
+		if (!url) throw new Error(`Missing download URL for chunk ${index + 1}`);
+
+		try {
+			const response = await fetch(url, { signal });
+			if (response.ok || signal?.aborted) return response;
+		} catch (error) {
+			if (signal?.aborted) throw error;
+		}
+
+		return fetch(`/api/share/${token}/chunks/${index}?grant=${encodeURIComponent(grant)}`, { signal });
 	};
 }

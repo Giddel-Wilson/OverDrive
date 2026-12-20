@@ -63,7 +63,8 @@ vi.mock('$server/blob-store', async () => {
 					next: keys.length > mem.pageSize ? slice[slice.length - 1] : undefined
 				};
 			},
-			presignPut: async (k: string) => [`https://b2.test/${k}`]
+			presignPut: async (k: string) => [`https://b2.test/${k}`],
+			presignGet: async (k: string) => `https://b2.test/${k}`
 		})
 	};
 });
@@ -141,10 +142,12 @@ import { GET as fileLinks, POST as shareCreate, DELETE as shareRevoke } from '..
 import { GET as allLinks } from '../../../routes/api/shares/+server';
 import { GET as publicShare, POST as beginShareDownload } from '../../../routes/api/share/[token]/+server';
 import { GET as publicChunk } from '../../../routes/api/share/[token]/chunks/[index]/+server';
+import { POST as publicChunkUrls } from '../../../routes/api/share/[token]/chunk-urls/+server';
 import { GET as backupRoute } from '../../../routes/api/cron/backup/+server';
 import { GET as adminBackupStatus } from '../../../routes/api/admin/backups/+server';
 import { encryptAndUploadFile } from '$crypto/upload-pipeline';
 import { downloadAndDecryptFile, unwrapRecordFileKey, decryptRecordMetadata, type EncryptedFileRecord } from '$crypto/download-pipeline';
+import { createShareChunkFetcher } from '$crypto/share-pipeline';
 import { restoreFileVersion } from '$crypto/versions';
 import { reencryptFileMeta } from '$crypto/vault';
 import { encryptPhotoThumbnail, decryptPhotoThumbnail } from '$crypto/thumbnails';
@@ -1142,6 +1145,12 @@ function installRouteNetwork(user: { id: string; email: string }) {
 			mem.blobs.set(url.pathname.slice(1), Uint8Array.from(init?.body as Uint8Array));
 			return new Response(null, { status: 200 });
 		}
+		if (url.hostname === 'b2.test' && method === 'GET') {
+			const bytes = mem.blobs.get(url.pathname.slice(1));
+			return bytes
+				? new Response(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+				: new Response(null, { status: 404 });
+		}
 		let handler: Handler | undefined;
 		let params: Record<string, string> = {};
 		if (url.pathname === '/api/files/upload') handler = ({ POST: upload, GET: uploadStatus, DELETE: uploadAbort, PUT: uploadRelay } as Record<string, Handler>)[method];
@@ -1156,6 +1165,7 @@ function installRouteNetwork(user: { id: string; email: string }) {
 			else if ((match = /^\/api\/files\/([^/]+)\/thumbnail$/.exec(url.pathname))) { handler = (method === 'GET' ? thumbnailGet : thumbnailPut) as Handler; params = { id: match[1] }; }
 			else if ((match = /^\/api\/files\/([^/]+)\/share$/.exec(url.pathname))) { handler = ({ GET: fileLinks, POST: shareCreate, DELETE: shareRevoke } as Record<string, Handler>)[method]; params = { id: match[1] }; }
 			else if ((match = /^\/api\/share\/([^/]+)\/chunks\/(\d+)$/.exec(url.pathname))) { handler = publicChunk as Handler; params = { token: match[1], index: match[2] }; }
+			else if ((match = /^\/api\/share\/([^/]+)\/chunk-urls$/.exec(url.pathname))) { handler = publicChunkUrls as Handler; params = { token: match[1] }; }
 			else if ((match = /^\/api\/share\/([^/]+)$/.exec(url.pathname))) { handler = (method === 'POST' ? beginShareDownload : publicShare) as Handler; params = { token: match[1] }; }
 		}
 		if (!handler) throw new Error(`Unhandled test request: ${method} ${url.pathname}`);
@@ -1349,7 +1359,7 @@ describe('share links and immutable downloads', () => {
 			expect(shared.ciphertextSha256).toBe(original.ciphertextSha256);
 			const admission = await call(beginShareDownload as Handler, 'POST', `/api/share/${link.token}`, { params: { token: link.token }, body: { versionNumber: 1 } });
 			const key = await unwrapShareFileKey(shared, 'share password');
-			const content = await downloadAndDecryptFile(shareRecordAsEncryptedFileRecord(shared), key, (index) => fetch(`/api/share/${link.token}/chunks/${index}?grant=${admission.body.grant}`));
+			const content = await downloadAndDecryptFile(shareRecordAsEncryptedFileRecord(shared), key, createShareChunkFetcher(link.token, admission.body.grant, shared.totalChunks));
 			expect(await content.blob.text()).toBe('shared original');
 			const owned = await call(allLinks as Handler, 'GET', '/api/shares', { user: account.user });
 			expect(owned.body.links).toHaveLength(1);
@@ -1370,6 +1380,19 @@ describe('share links and immutable downloads', () => {
 			const link = await createShareLink(record, account.kp.privateKey, 'share password', { kdfParams: DEFAULT_PBKDF2_PARAMS, maxDownloads: 1 });
 			const admitted = await call(beginShareDownload as Handler, 'POST', `/api/share/${link.token}`, { params: { token: link.token }, body: { versionNumber: 1 } });
 			expect(admitted.status).toBe(200);
+			const signed = await call(publicChunkUrls as Handler, 'POST', `/api/share/${link.token}/chunk-urls`, {
+				params: { token: link.token },
+				body: { grant: admitted.body.grant, indexes: [0, 1] }
+			});
+			expect(signed.status).toBe(200);
+			expect(signed.body.urls).toEqual({
+				0: `https://b2.test/${account.user.id}/${fileId}/chunk-0`,
+				1: `https://b2.test/${account.user.id}/${fileId}/chunk-1`
+			});
+			expect((await call(publicChunkUrls as Handler, 'POST', `/api/share/${link.token}/chunk-urls`, {
+				params: { token: link.token },
+				body: { grant: 'invalid-grant', indexes: [0] }
+			})).status).toBe(401);
 			for (const index of [0, 1, 0]) expect((await call(publicChunk as Handler, 'GET', `/api/share/${link.token}/chunks/${index}?grant=${admitted.body.grant}`, { params: { token: link.token, index: String(index) } })).status).toBe(200);
 			const exhausted = (await db.select().from(shareLinks).where(eq(shareLinks.token, link.token)))[0];
 			expect(exhausted.downloadCount).toBe(1);

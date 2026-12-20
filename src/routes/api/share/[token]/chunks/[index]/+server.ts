@@ -1,4 +1,4 @@
-import { error, json } from '@sveltejs/kit';
+import { error } from '@sveltejs/kit';
 import { filesStore } from '$server/blob-store';
 import { logAccess } from '$server/access-log';
 import { sharedFile, verifyDownloadGrant } from '$server/shared-files';
@@ -31,5 +31,5 @@ export const GET: RequestHandler = async ({ params, getClientAddress, url }) => 
 		});
 	}
 
-	return json({ chunk: Buffer.from(new Uint8Array(chunk)).toString('base64') }, { headers: { 'Cache-Control': 'no-store' } });
+	return new Response(chunk, { headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/octet-stream' } });
 };

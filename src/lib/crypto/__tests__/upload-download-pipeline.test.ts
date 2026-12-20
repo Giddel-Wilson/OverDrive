@@ -201,6 +201,36 @@ describe('resume and fallback', () => {
 });
 
 describe('integrity on download', () => {
+	it('times out and retries chunk requests that never respond', async () => {
+		const server = installFakeServer();
+		const kp = await generateEcdhKeypair();
+		const { fileId } = await encryptAndUploadFile({
+			file: makeFile(1000),
+			recipientPublicKey: kp.publicKey,
+			choice: { fileAlgo: 'AES-GCM', keyAlgo: 'ECDH-P256' }
+		});
+		const record = server.record(fileId);
+		const key = await unwrapRecordFileKey(record, kp.privateKey);
+		const fetchChunk = vi.fn(
+			(_index: number, signal?: AbortSignal) =>
+				new Promise<Response>((_resolve, reject) => {
+					signal?.addEventListener('abort', () => reject(new DOMException('Timed out', 'AbortError')), { once: true });
+				})
+		);
+
+		vi.useFakeTimers();
+		try {
+			const result = expect(
+				decryptFileToSink(record, key, createBlobSink().sink, { fetchChunk })
+			).rejects.toThrow();
+			await vi.runAllTimersAsync();
+			await result;
+			expect(fetchChunk).toHaveBeenCalledTimes(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('aborts the sink (never commits) when stored ciphertext was tampered with', async () => {
 		const server = installFakeServer();
 		const kp = await generateEcdhKeypair();
@@ -222,7 +252,10 @@ describe('integrity on download', () => {
 		const { fileId } = await encryptAndUploadFile({ file: makeFile(100), recipientPublicKey: kp.publicKey, choice: { fileAlgo: 'AES-GCM', keyAlgo: 'ECDH-P256' } });
 		const record = { ...server.record(fileId), ciphertextSha256: '' };
 		const key = await unwrapRecordFileKey(record, kp.privateKey);
-		await expect(decryptFileToSink(record, key, createBlobSink().sink)).rejects.toThrow(/never finished/);
+		const events: string[] = [];
+		const sink: PlaintextSink = { write: () => void events.push('write'), commit: () => void events.push('commit'), abort: () => void events.push('abort') };
+		await expect(decryptFileToSink(record, key, sink)).rejects.toThrow(/never finished/);
+		expect(events).toEqual(['abort']);
 	});
 });
 

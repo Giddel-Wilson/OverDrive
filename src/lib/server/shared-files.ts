@@ -48,11 +48,15 @@ export async function downloadGrant(token: string, versionNumber: number, until:
 		.setIssuedAt().setExpirationTime(Math.floor(until.getTime() / 1000)).sign(signingKey());
 }
 
-export async function verifyDownloadGrant(grant: string | null, token: string): Promise<number> {
+export async function verifyDownloadGrantDetails(grant: string | null, token: string) {
 	if (!grant || grant.length > 2048) error(401, 'Start a download from the shared-file page first');
 	try {
 		const { payload } = await jwtVerify(grant, signingKey(), { audience: [audience, LEGACY_SHARE_DOWNLOAD_AUDIENCE], algorithms: ['HS256'] });
-		if (payload.token !== token || !Number.isInteger(payload.versionNumber)) error(401, 'Invalid download grant');
-		return payload.versionNumber as number;
+		if (payload.token !== token || !Number.isInteger(payload.versionNumber) || !Number.isInteger(payload.exp)) error(401, 'Invalid download grant');
+		return { versionNumber: payload.versionNumber as number, expiresAt: payload.exp as number };
 	} catch { error(401, 'The download grant expired. Start the download again.'); }
+}
+
+export async function verifyDownloadGrant(grant: string | null, token: string): Promise<number> {
+	return (await verifyDownloadGrantDetails(grant, token)).versionNumber;
 }

@@ -175,6 +175,10 @@ function createStore(targets: StoreTarget[]) {
 			return Promise.all(stores.map(({ client, bucket }) =>
 				getSignedUrl(client, new PutObjectCommand({ Bucket: bucket, Key: key }), { expiresIn })
 			));
+		},
+
+		async presignGet(key: string, expiresIn = PRESIGN_EXPIRES_SECONDS): Promise<string> {
+			return getSignedUrl(primary.client, new GetObjectCommand({ Bucket: primary.bucket, Key: key }), { expiresIn });
 		}
 	};
 }
